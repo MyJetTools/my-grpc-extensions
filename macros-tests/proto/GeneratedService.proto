@@ -1,0 +1,23 @@
+syntax = "proto3";
+package generated_service;
+import "google/protobuf/empty.proto";
+
+message NumbersRequest {
+    // How many events the handler numbers before it answers
+    int32 Events = 1;
+}
+
+message NumbersResponse {
+    // The number the last event of the handler took
+    uint64 LastNo = 1;
+}
+
+service GeneratedService {
+    rpc Answer(NumbersRequest) returns (NumbersResponse);
+    rpc Fail(NumbersRequest) returns (NumbersResponse);
+    rpc ReturnEarly(NumbersRequest) returns (NumbersResponse);
+    rpc AnswerStream(NumbersRequest) returns (stream NumbersResponse);
+    // Each request of the stream numbers its events
+    rpc Collect(stream NumbersRequest) returns (NumbersResponse);
+    rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+}

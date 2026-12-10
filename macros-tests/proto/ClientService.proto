@@ -1,0 +1,23 @@
+syntax = "proto3";
+package client_service;
+import "google/protobuf/empty.proto";
+
+// The client macro implements an executor per pair of request and response types, so each RPC has
+// types of its own. Empty: the server the client calls answers every message empty.
+message AnswerRequest {}
+message AnswerResponse {}
+message FailRequest {}
+message FailResponse {}
+message StreamRequest {}
+message StreamResponse {}
+message CollectRequest {}
+message CollectResponse {}
+
+service ClientService {
+    rpc Answer(AnswerRequest) returns (AnswerResponse);
+    rpc Fail(FailRequest) returns (FailResponse);
+    rpc AnswerStream(StreamRequest) returns (stream StreamResponse);
+    // Compiled, not called: the server the client calls does not read a stream
+    rpc Collect(stream CollectRequest) returns (CollectResponse);
+    rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+}

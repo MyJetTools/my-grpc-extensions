@@ -6,6 +6,7 @@ Utilities and proc-macros that simplify building gRPC clients and servers on top
 - `my-grpc-extensions` – core helpers (channels, request builders with retries/background ping, streaming utilities, telemetry hooks, SSH/TLS support).
 - `my-grpc-client-macros` – `#[generate_grpc_client]` macro that builds strongly typed clients from your `.proto` with configurable retries/timeouts and optional per-method overrides.
 - `my-grpc-server-macros` – server-side macros that inject telemetry context and helpers to send collections/streams.
+- `macros-tests` – not published: tests of the code the server and client macros generate, built against protos of their own (`protoc` needed, as for any tonic build).
 
 ## Install
 Add from Git with the features you need:
@@ -242,6 +243,26 @@ The event of a streamed response is written when the stream ends, not when the h
 its duration covers the whole response. A client which stops reading half-way ends the stream as
 well, and that is written as a success.
 
+### Event numbers across services: `process-no`
+
+The clocks of services differ, so a trace is ordered by a number each event of a process takes
+(my-telemetry, `PROCESS_NO_HEADER`). The numbers go through a call both ways in the `process-no`
+metadata, `<process id>:<last number>` pairs joined by `,`, sent beside `process-id`:
+
+- The server goes on from the numbers the request comes with **before** the request event takes its
+  number, and the request event takes it as the request comes - so it numbers before the events of
+  its handler, though it is written after them.
+- The server answers with the last numbers of the processes of the request as the handler returns:
+  in the metadata of the response, or of the error status - a failed call returns them too. A
+  streamed response answers them in its headers, which go before the stream: what the events of the
+  stream take later cannot go back to the caller.
+- Nothing is answered for a request without a `process-id`, and a pair of `process-no` which does
+  not read is skipped.
+
+The helper the generated code uses is public, for a handler which is neither generated nor
+`#[with_telemetry]`: `my_grpc_extensions::answer_process_no(ctx, result)` puts the numbers into a
+`Result<tonic::Response<T>, tonic::Status>`.
+
 ### Telemetry in a handwritten handler: `#[with_telemetry]`
 
 A handler you write yourself - a method of the tonic service trait rather than one `generate_server!`
@@ -264,8 +285,15 @@ makes, and `my_telemetry_ctx` writes the event `GRPC: {handler_fn_name}` when it
 without such a line does not compile: the attribute stops with
 `Could not find 'let request = request.into_inner()' in fn body`.
 
-Unlike `generate_server!`, the attribute does not see what the handler returns, so two things are
-left to the handler:
+The attribute also wraps the body - `let result: TReturn = async { body }.await;` - so that whatever
+it returns answers the caller with the event numbers (`process-no`, see above), the error status
+too. A `return` or a `?` in the body leaves the wrapped body, not the handler, so they are answered
+as well. It wraps the method of a `#[tonic::async_trait]` impl and a plain
+`async fn name(..) -> TReturn`; any other function only gets the context, and does not answer the
+numbers.
+
+Unlike `generate_server!`, the attribute does not know what an error or a stream of the handler
+means, so two things are left to the handler:
 
 - **An error is written as a success** (`done`) unless the handler marks it:
   `my_telemetry_ctx.set_error(&status)` before it returns `Err(status)`.
@@ -677,6 +705,15 @@ pub async fn get_items(
 ```
 
 Cargo unifies features across the whole build, so the argument appears as soon as any crate of your dependency graph enables `with-telemetry` on `my-grpc-extensions`, not only your own `Cargo.toml`.
+
+Each call sends the context in `process-id` and the last event numbers of its processes in
+`process-no`, read as the request goes - each retry again - and the client goes on from the numbers
+the server answers with: in the response, the headers of a streamed response, or the error status.
+So the events the caller takes after the call number after the ones of the server (see
+[Event numbers across services](#event-numbers-across-services-process-no)). A client of your own
+sends them through `GrpcClientInterceptor` and goes on from the answer with
+`my_grpc_extensions::go_on_from_process_no(&result)` before it takes the message out of the
+response.
 
 The generated code names `my_telemetry` by crate path and `my-grpc-extensions` does not re-export it, so `my-telemetry` has to be a dependency of your crate. Take the tag `my-grpc-extensions` itself depends on, so that both resolve to the same crate and `MyTelemetryContext` stays one type:
 

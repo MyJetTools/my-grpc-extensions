@@ -1,0 +1,34 @@
+[package]
+name = "macros-tests"
+version = "0.1.0"
+edition = "2021"
+# Tests of the code the server and client macros generate, built against protos of its own:
+# nothing to publish, and no crate depends on it
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+my-grpc-extensions = { path = "../my-grpc-extensions", features = [
+    "grpc-client",
+    "grpc-server",
+    "with-telemetry",
+] }
+# The tag my-grpc-extensions depends on, so MyTelemetryContext is one type
+my-telemetry = { tag = "1.3.0", git = "https://github.com/MyJetTools/my-telemetry.git" }
+
+tonic = "*"
+tonic-prost = "*"
+prost = "*"
+tokio = { version = "*", features = ["full"] }
+tokio-stream = { version = "*", features = ["net"] }
+async-trait = "*"
+futures-core = "*"
+futures-util = "*"
+hyper = { version = "*", features = ["server", "http2"] }
+hyper-util = { version = "*", features = ["tokio"] }
+http-body-util = "*"
+bytes = "*"
+
+[build-dependencies]
+tonic-prost-build = "*"

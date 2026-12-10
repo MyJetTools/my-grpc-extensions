@@ -5,4 +5,5 @@ members = [
     "my-grpc-server-macros",
     "external-dependencies",
     "proto-file-reader",
+    "macros-tests",
 ]

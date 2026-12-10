@@ -8,6 +8,10 @@ pub mod grpc_server_streams;
 mod grpc_server_telemetry_context;
 #[cfg(feature = "with-telemetry")]
 pub use grpc_server_telemetry_context::*;
+#[cfg(feature = "with-telemetry")]
+mod process_no;
+#[cfg(feature = "with-telemetry")]
+pub use process_no::*;
 pub mod read_grpc_stream;
 pub use grpc_channel::*;
 #[cfg(feature = "with-telemetry")]

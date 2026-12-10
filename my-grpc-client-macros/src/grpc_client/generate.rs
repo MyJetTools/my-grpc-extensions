@@ -50,7 +50,7 @@ pub fn generate(
     let grpc_service_name = &proto_file.service_name;
     let grpc_service_name_token = proc_macro2::TokenStream::from_str(format!("{}Client",proto_file.get_service_name().as_str()).as_str()).unwrap() ;
 
-    let interfaces = super::generate_interfaces_implementations(struct_name, &proto_file);
+    let interfaces = super::generate_interfaces_implementations(struct_name, &proto_file, with_telemetry);
 
 
     let overrides = FnOverride::new(&params_list)?;

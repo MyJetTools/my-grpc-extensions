@@ -1,20 +1,22 @@
 #[cfg(feature = "with-telemetry")]
 use my_telemetry::MyTelemetryContext;
-use my_telemetry::TelemetryEventTag;
+use my_telemetry::{EventNumbers, TelemetryEventTag};
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
 
-type TelemetryResponseStream<TItem> = Pin<
-    Box<dyn futures_util::Stream<Item = Result<TItem, tonic::Status>> + Send + Sync + 'static>,
->;
+type TelemetryResponseStream<TItem> =
+    Pin<Box<dyn futures_util::Stream<Item = Result<TItem, tonic::Status>> + Send + Sync + 'static>>;
 
 /// Writes the telemetry event of a request when it is dropped: a success, unless the request was
 /// marked as failed with `set_error` or the handler panicked.
 pub struct GrpcServerTelemetryContext {
     ctx: Option<MyTelemetryContext>,
+    // Taken as the request comes, so the request event numbers before the events of its handler,
+    // though it is written after them
+    numbers: EventNumbers,
     pub started: DateTimeAsMicroseconds,
     addr: Option<SocketAddr>,
     method: Option<String>,
@@ -24,6 +26,7 @@ pub struct GrpcServerTelemetryContext {
 impl GrpcServerTelemetryContext {
     pub fn new(ctx: MyTelemetryContext, addr: Option<SocketAddr>, method: String) -> Self {
         Self {
+            numbers: ctx.take_event_numbers(),
             ctx: Some(ctx),
             started: DateTimeAsMicroseconds::now(),
             addr,
@@ -104,22 +107,26 @@ impl Drop for GrpcServerTelemetryContext {
             None => None,
         };
 
+        let numbers = std::mem::take(&mut self.numbers);
+
         if let Some(ctx) = self.ctx.take() {
             if let Some(method) = method {
                 match fail {
-                    Some(fail) => my_telemetry::TELEMETRY_INTERFACE.write_fail(
+                    Some(fail) => my_telemetry::TELEMETRY_INTERFACE.write_fail_with_numbers(
                         &ctx,
                         started,
                         format!("GRPC: {}", method),
                         fail,
                         tags,
+                        numbers,
                     ),
-                    None => my_telemetry::TELEMETRY_INTERFACE.write_success(
+                    None => my_telemetry::TELEMETRY_INTERFACE.write_success_with_numbers(
                         &ctx,
                         started,
                         format!("GRPC: {}", method),
                         "done".to_string(),
                         tags,
+                        numbers,
                     ),
                 }
             }
@@ -149,11 +156,16 @@ impl<TItem> futures_util::Stream for TelemetryTrackedStream<TItem> {
     }
 }
 
+/// The context of a request, read from its metadata: the processes of `process-id`, which go on
+/// from the numbers of [`my_telemetry::PROCESS_NO_HEADER`] - before the request event takes its
+/// number.
 pub fn get_telemetry(
     metadata: &tonic::metadata::MetadataMap,
     addr: Option<SocketAddr>,
     method: &str,
 ) -> GrpcServerTelemetryContext {
+    crate::process_no::go_on_from_metadata(metadata);
+
     let ctx = match metadata.get("process-id") {
         Some(process_id) => match std::str::from_utf8(process_id.as_bytes()) {
             Ok(process_id) => parse_process_id(process_id),
@@ -227,15 +239,29 @@ mod tests {
         )
     }
 
-    // (process_id, data, success, fail)
-    fn take_events() -> Vec<(i64, String, Option<String>, Option<String>)> {
+    // process_id, no, data, success, fail
+    type Event = (i64, u64, String, Option<String>, Option<String>);
+
+    // The events of the processes below 100 - the ones of `test_what_is_written_on_drop`. The other
+    // tests have processes of their own, and what they write once that test has switched the writer
+    // on is not its business.
+    fn take_events() -> Vec<Event> {
         my_telemetry::TELEMETRY_INTERFACE
             .telemetry_collector
             .lock()
             .get_events()
             .unwrap_or_default()
             .into_iter()
-            .map(|event| (event.process_id, event.data, event.success, event.fail))
+            .filter(|event| event.process_id < 100)
+            .map(|event| {
+                (
+                    event.process_id,
+                    event.no,
+                    event.data,
+                    event.success,
+                    event.fail,
+                )
+            })
             .collect()
     }
 
@@ -258,9 +284,16 @@ mod tests {
         assert_eq!(
             take_events(),
             vec![
-                (1, "GRPC: Done".to_string(), Some("done".to_string()), None),
+                (
+                    1,
+                    1,
+                    "GRPC: Done".to_string(),
+                    Some("done".to_string()),
+                    None
+                ),
                 (
                     2,
+                    1,
                     "GRPC: Failed".to_string(),
                     None,
                     Some("NotFound: no user".to_string())
@@ -283,7 +316,13 @@ mod tests {
 
         assert_eq!(
             take_events(),
-            vec![(3, "GRPC: Stream".to_string(), Some("done".to_string()), None)]
+            vec![(
+                3,
+                1,
+                "GRPC: Stream".to_string(),
+                Some("done".to_string()),
+                None
+            )]
         );
 
         let stream: TelemetryResponseStream<u32> = Box::pin(futures_util::stream::iter(vec![
@@ -306,15 +345,43 @@ mod tests {
             vec![
                 (
                     4,
+                    1,
                     "GRPC: FailedStream".to_string(),
                     None,
                     Some("Aborted: gave up".to_string())
                 ),
                 (
                     5,
+                    1,
                     "GRPC: NotStartedStream".to_string(),
                     None,
                     Some("Internal: Result is already taken".to_string())
+                ),
+            ]
+        );
+
+        // The handler writes an event of its own before the request ends: the request event is
+        // written after it, but numbered before it
+        let request = new_ctx(6, "Parent");
+        my_telemetry::TELEMETRY_INTERFACE.write_success(
+            request.get_ctx(),
+            DateTimeAsMicroseconds::now(),
+            "Child".to_string(),
+            "ok".to_string(),
+            None,
+        );
+        drop(request);
+
+        assert_eq!(
+            take_events(),
+            vec![
+                (6, 2, "Child".to_string(), Some("ok".to_string()), None),
+                (
+                    6,
+                    1,
+                    "GRPC: Parent".to_string(),
+                    Some("done".to_string()),
+                    None
                 ),
             ]
         );
@@ -328,5 +395,57 @@ mod tests {
         let telemetry = get_telemetry(&metadata, None, "Test");
 
         assert!(matches!(telemetry.get_ctx(), MyTelemetryContext::Empty));
+    }
+
+    fn metadata(process_id: i64, process_no: Option<&str>) -> tonic::metadata::MetadataMap {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert("process-id", process_id.to_string().parse().unwrap());
+
+        if let Some(process_no) = process_no {
+            metadata.insert(my_telemetry::PROCESS_NO_HEADER, process_no.parse().unwrap());
+        }
+
+        metadata
+    }
+
+    #[test]
+    fn test_the_request_goes_on_from_the_numbers_it_comes_with() {
+        const PROCESS: i64 = 1_700_000_000_300_001;
+
+        let telemetry = get_telemetry(
+            &metadata(PROCESS, Some(&format!("{}:41", PROCESS))),
+            None,
+            "Test",
+        );
+
+        // The request event has taken the number after the caller's, and the handler goes on
+        // from it
+        assert_eq!(
+            Some(format!("{}:42", PROCESS)),
+            telemetry.get_ctx().get_process_no_header()
+        );
+        assert_eq!(43, telemetry.get_ctx().take_event_numbers().get(PROCESS));
+    }
+
+    #[test]
+    fn test_a_request_without_numbers_starts_its_process_at_1() {
+        const PROCESS: i64 = 1_700_000_000_300_002;
+        const BROKEN: i64 = 1_700_000_000_300_003;
+
+        let telemetry = get_telemetry(&metadata(PROCESS, None), None, "Test");
+        assert_eq!(
+            Some(format!("{}:1", PROCESS)),
+            telemetry.get_ctx().get_process_no_header()
+        );
+
+        let telemetry = get_telemetry(
+            &metadata(BROKEN, Some(&format!("{}:abc,:5,{}", BROKEN, BROKEN))),
+            None,
+            "Test",
+        );
+        assert_eq!(
+            Some(format!("{}:1", BROKEN)),
+            telemetry.get_ctx().get_process_no_header()
+        );
     }
 }

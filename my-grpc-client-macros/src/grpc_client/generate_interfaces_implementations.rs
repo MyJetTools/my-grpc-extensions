@@ -6,6 +6,7 @@ use proto_file_reader::{ParamType, ProtoServiceDescription};
 pub fn generate_interfaces_implementations(
     struct_name: &Ident,
     proto_file: &ProtoServiceDescription,
+    with_telemetry: bool,
 ) -> Vec<proc_macro2::TokenStream> {
     let mut result = Vec::new();
 
@@ -34,6 +35,8 @@ pub fn generate_interfaces_implementations(
                     proc_macro2::TokenStream::from_str(input_param_type.get_input_param_invoke())
                         .unwrap();
 
+                let read_response = read_response(&fn_name, with_telemetry);
+
                 let quote = quote::quote! {
                     #[async_trait::async_trait]
                     impl
@@ -59,7 +62,7 @@ pub fn generate_interfaces_implementations(
                                 request.metadata_mut().insert("host", meta_data);
                             }
 
-                            let result = service.#fn_name(request).await?;
+                            #read_response
                             Ok(result.into_inner())
                         }
                     }
@@ -83,6 +86,8 @@ pub fn generate_interfaces_implementations(
                 let input_param_invoke =
                     proc_macro2::TokenStream::from_str(input_param_type.get_input_param_invoke())
                         .unwrap();
+
+                let read_response = read_response(&fn_name, with_telemetry);
 
                 let quote = quote::quote! {
                     #[async_trait::async_trait]
@@ -109,7 +114,7 @@ pub fn generate_interfaces_implementations(
                                 request.metadata_mut().insert("host", meta_data);
                             }
 
-                            let result = service.#fn_name(request).await?;
+                            #read_response
                             Ok(result.into_inner())
                         }
                     }
@@ -134,6 +139,8 @@ pub fn generate_interfaces_implementations(
                 let fn_name =
                     proc_macro2::TokenStream::from_str(rpc.get_fn_name().as_snake_case().as_str())
                         .unwrap();
+
+                let read_response = read_response(&fn_name, with_telemetry);
 
                 let quote = quote::quote! {
                     #[async_trait::async_trait]
@@ -160,7 +167,7 @@ pub fn generate_interfaces_implementations(
                                 request.metadata_mut().insert("host", meta_data);
                             }
 
-                            let result = service.#fn_name(request).await?;
+                            #read_response
                             Ok(result.into_inner())
                         }
                     }
@@ -177,6 +184,26 @@ pub fn generate_interfaces_implementations(
     }
 
     result
+}
+
+// With telemetry the server answers - with the response, its headers if it is streamed, or the
+// error status - the last numbers of the processes of the call, and the events the caller takes next
+// go on from them.
+fn read_response(
+    fn_name: &proc_macro2::TokenStream,
+    with_telemetry: bool,
+) -> proc_macro2::TokenStream {
+    if with_telemetry {
+        quote::quote! {
+            let result = service.#fn_name(request).await;
+            my_grpc_extensions::go_on_from_process_no(&result);
+            let result = result?;
+        }
+    } else {
+        quote::quote! {
+            let result = service.#fn_name(request).await?;
+        }
+    }
 }
 
 fn get_interface_name(

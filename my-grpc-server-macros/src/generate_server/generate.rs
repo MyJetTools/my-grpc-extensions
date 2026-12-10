@@ -74,28 +74,42 @@ pub fn generate(input: proc_macro2::TokenStream) -> Result<proc_macro::TokenStre
 
     // Applies to unary responses only. A streamed response is already a Result - it is unwrapped by
     // get_result() and must stay untouched no matter what the flag says.
+    //
+    // With telemetry the response - or the error status, so a failed call too - answers the caller
+    // with the last numbers of the processes of the request, which the caller goes on from.
     let unary_result_conversion = if with_error {
         if with_telemetry {
-            // The error leaves the handler through `?`, so the telemetry context has to learn about
+            // The error leaves the handler as a status, so the telemetry context has to learn about
             // it before that - otherwise the failed request is written as a success.
             quote::quote! {
                 let result: Result<_, tonic::Status> = result.map_err(Into::into);
                 if let Err(status) = &result {
                     my_telemetry_ctx.set_error(status);
                 }
-                Ok(result?.into())
+                let result: Result<tonic::Response<_>, tonic::Status> = result.map(Into::into);
+                my_grpc_extensions::answer_process_no(my_telemetry, result)
             }
         } else {
             quote::quote! {Ok(result?.into())}
+        }
+    } else if with_telemetry {
+        quote::quote! {
+            let response: tonic::Response<_> = result.into();
+            my_grpc_extensions::answer_process_no(my_telemetry, Ok(response))
         }
     } else {
         quote::quote! {Ok(result.into())}
     };
 
     // The handler of a streamed response returns as soon as the stream is set up. The telemetry
-    // context goes into the stream, so the event is written when the response ends.
+    // context goes into the stream, so the event is written when the response ends. The numbers
+    // are answered in the headers, which go before the stream: the ones the stream takes later
+    // cannot go back to the caller.
     let stream_result_conversion = if with_telemetry {
-        quote::quote! {my_telemetry_ctx.track_stream(result.get_result())}
+        quote::quote! {
+            let result = my_grpc_extensions::answer_process_no(my_telemetry, result.get_result());
+            my_telemetry_ctx.track_stream(result)
+        }
     } else {
         quote::quote! {result.get_result()}
     };
@@ -138,7 +152,7 @@ pub fn generate(input: proc_macro2::TokenStream) -> Result<proc_macro::TokenStre
         let (out_type, result_conversion) = if let Some(out_param) = rpc.get_output_param() {
             match out_param {
                 proto_file_reader::ParamType::Single(tp_name) => {
-                        let tp_name = proto_file_reader::format_proto_param_name(tp_name);
+                    let tp_name = proto_file_reader::format_proto_param_name(tp_name);
                     let tp_name = proc_macro2::TokenStream::from_str(&tp_name).unwrap();
                     (
                         quote::quote! {tonic::Response<#tp_name>},
@@ -149,12 +163,11 @@ pub fn generate(input: proc_macro2::TokenStream) -> Result<proc_macro::TokenStre
                     let tp_name = proto_file_reader::format_proto_param_name(tp_name);
                     let tp_name = tp_name.as_str();
 
-                    let fn_name_streamed = format!("{}Stream",  fn_name_str.as_str());
+                    let fn_name_streamed = format!("{}Stream", fn_name_str.as_str());
 
                     stream_description = quote::quote! {
                          generate_server_stream!(stream_name: #fn_name_streamed, item_name: #tp_name);
                     };
-
 
                     let fn_name =
                         proc_macro2::TokenStream::from_str(fn_name_streamed.as_str()).unwrap();
