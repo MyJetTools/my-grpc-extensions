@@ -8,6 +8,7 @@ mod request_builder;
 mod request_builder_with_input_stream;
 mod request_builder_with_input_stream_with_retires;
 mod request_builder_with_retries;
+mod retry_policy;
 mod streamed_response;
 pub use grpc_channel::*;
 pub use grpc_channel_holder::*;

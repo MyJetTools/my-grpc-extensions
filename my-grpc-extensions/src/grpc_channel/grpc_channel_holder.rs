@@ -319,6 +319,20 @@ impl GrpcChannelHolder {
                 .await;
         }
 
+        // Refused whatever the features are: tonic takes `https` for a name of the scheme only, and
+        // would send the calls in plain text without a word.
+        if connect_url.is_grpc_tls_endpoint() {
+            //let cert = Certificate::from_pem(my_tls::ALL_CERTIFICATES);
+            // let tls = ClientTlsConfig::new()
+            //    .ca_certificate(cert)
+            //    .domain_name(super::extract_domain_name(connect_url.as_str()));
+            // end_point = end_point.tls_config(tls).unwrap();
+            return Err(GrpcReadError::Other(format!(
+                "TLS is not implemented yet for endpoint: {}",
+                connect_url.as_str()
+            )));
+        }
+
         let pinned_addr = match connect_url.get_resolved_ip() {
             Ok(Some(ip)) => Some(SocketAddr::new(ip, Self::get_pinned_port(&connect_url)?)),
             Ok(None) => None,
@@ -337,19 +351,6 @@ impl GrpcChannelHolder {
                     )));
                 }
             };
-
-            #[cfg(any(feature = "with-ring-tls", feature = "with-rust-tls"))]
-            if connect_url.is_grpc_tls_endpoint() {
-                //let cert = Certificate::from_pem(my_tls::ALL_CERTIFICATES);
-                // let tls = ClientTlsConfig::new()
-                //    .ca_certificate(cert)
-                //    .domain_name(super::extract_domain_name(connect_url.as_str()));
-                // end_point = end_point.tls_config(tls).unwrap();
-                return Err(GrpcReadError::Other(format!(
-                    "TLS is not implemented yet for endpoint: {}",
-                    connect_url.as_str()
-                )));
-            }
 
             match tokio::time::timeout(
                 request_timeout,
@@ -449,6 +450,42 @@ mod test {
             get_reported_host(channel, rx).await.as_deref(),
             Some("my-service.example.com")
         );
+    }
+
+    /// Tonic would open it, and the calls would go in plain text.
+    #[tokio::test]
+    async fn an_https_endpoint_is_refused_before_it_is_dialed() {
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        for url in [
+            format!("https://127.0.0.1:{port}"),
+            format!("HTTPS://127.0.0.1:{port}"),
+            format!("https://my-service.example.com@127.0.0.1:{port}"),
+        ] {
+            let err = super::GrpcChannelHolder::new()
+                .create_channel(
+                    url.clone(),
+                    "test",
+                    Duration::from_secs(5),
+                    #[cfg(all(unix, feature = "with-ssh"))]
+                    crate::ssh::SshTargetInner {
+                        private_key_resolver: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                format!("{err:?}"),
+                format!("Other(\"TLS is not implemented yet for endpoint: {url}\")")
+            );
+        }
+
+        let dialed = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+        assert!(dialed.is_err());
     }
 
     /// A channel to a unix socket names `unix.socket`, unless it is given an

@@ -1,0 +1,32 @@
+syntax = "proto3";
+package calls_service;
+import "google/protobuf/empty.proto";
+
+message WorkRequest {
+    // How long the handler works before it answers
+    int32 WorkMillis = 1;
+    // It panics instead of the answer
+    bool Panics = 2;
+    // The gRPC code it answers with, 0 - a response
+    int32 AnswerCode = 3;
+}
+
+// The client macro implements an executor per pair of request and response types, so each RPC has a
+// response of its own.
+message WorkResponse {}
+message WorkOnceResponse {}
+message WorkIdempotentResponse {}
+message WorkStreamResponse {}
+message CollectResponse {}
+
+service CallsService {
+    rpc Work(WorkRequest) returns (WorkResponse);
+    // The clients override the parameters of these two
+    rpc WorkOnce(WorkRequest) returns (WorkOnceResponse);
+    rpc WorkIdempotent(WorkRequest) returns (WorkIdempotentResponse);
+    // Works, and then returns a stream of one item
+    rpc WorkStream(WorkRequest) returns (stream WorkStreamResponse);
+    // Reads the stream to its end, and then works as its last request says
+    rpc Collect(stream WorkRequest) returns (CollectResponse);
+    rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+}

@@ -6,6 +6,7 @@ fn main() {
                 "proto/PlainService.proto",
                 "proto/HandwrittenService.proto",
                 "proto/ClientService.proto",
+                "proto/CallsService.proto",
             ],
             &["proto"],
         )

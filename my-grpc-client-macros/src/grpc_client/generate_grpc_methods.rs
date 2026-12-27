@@ -7,6 +7,7 @@ use super::fn_override::FnOverride;
 pub fn generate_grpc_methods(
     proto_file: &ProtoServiceDescription,
     retries_amount: usize,
+    idempotent: bool,
     overrides: &HashMap<String, FnOverride>,
     width_telemetry: bool,
 ) -> Vec<proc_macro2::TokenStream> {
@@ -27,15 +28,24 @@ pub fn generate_grpc_methods(
         let request_fn_name = get_request_fn_name(input_param.as_ref());
         let response_fn_name = get_response_fn_name(output_param.as_ref());
 
-        let retries_amount = if let Some(value) = overrides.get(&rpc.name) {
-            value.retries
-        } else {
-            retries_amount
-        };
+        let fn_override = overrides.get(&rpc.name);
+
+        let retries_amount = fn_override
+            .and_then(|fn_override| fn_override.retries)
+            .unwrap_or(retries_amount);
+
+        let idempotent = fn_override
+            .and_then(|fn_override| fn_override.idempotent)
+            .unwrap_or(idempotent);
 
         let with_retries = if retries_amount > 0 {
             let amount = proc_macro2::Literal::usize_unsuffixed(retries_amount);
-            quote::quote!(.with_retries(#amount))
+
+            if idempotent {
+                quote::quote!(.with_retries(#amount).idempotent())
+            } else {
+                quote::quote!(.with_retries(#amount))
+            }
         } else {
             quote::quote!()
         };

@@ -90,7 +90,7 @@ pub fn generate(input: proc_macro2::TokenStream) -> Result<proc_macro::TokenStre
                 my_grpc_extensions::answer_process_no(my_telemetry, result)
             }
         } else {
-            quote::quote! {Ok(result?.into())}
+            quote::quote! {result.map(Into::into).map_err(Into::into)}
         }
     } else if with_telemetry {
         quote::quote! {
@@ -114,21 +114,26 @@ pub fn generate(input: proc_macro2::TokenStream) -> Result<proc_macro::TokenStre
         quote::quote! {result.get_result()}
     };
 
+    // A handler may have any name, `app` too
+    let app = proc_macro2::Ident::new("app", proc_macro2::Span::mixed_site());
+
     let mut functions = Vec::new();
 
     for rpc in service_description.rpc.iter() {
         let fn_name_str = rpc.get_fn_name();
 
-        let telemetry_injection = if with_telemetry {
-            let with_telemetry = crate::consts::inject_telemetry_line(fn_name_str.as_str());
-
-            Some(with_telemetry)
-        } else {
-            None
-        };
-
         let fn_name =
             proc_macro2::TokenStream::from_str(fn_name_str.as_snake_case().as_str()).unwrap();
+
+        let input_is_stream = match rpc.get_input_param() {
+            Some(input_param) => input_param.is_stream(),
+            None => false,
+        };
+
+        let output_is_stream = match rpc.get_output_param() {
+            Some(output_param) => output_param.is_stream(),
+            None => false,
+        };
 
         let input_param = if let Some(input_param) = rpc.get_input_param() {
             match input_param {
@@ -184,28 +189,65 @@ pub fn generate(input: proc_macro2::TokenStream) -> Result<proc_macro::TokenStre
             )
         };
 
-        if let Some(telemetry_injection) = telemetry_injection {
-            functions.push(quote::quote! {
-
-                #stream_description
-
-                async fn #fn_name(&self, request:#input_param)->Result<#out_type, tonic::Status>{
-                    #telemetry_injection
-                    let request = request.into_inner();
-                    let result = #fn_name(&self.app, request.into(),my_telemetry).await;
+        // The telemetry context is made as the request comes, and goes into the handler: the event is
+        // written when the handler ends, which can be later than the call does.
+        let (create_telemetry_ctx, call_handler) = if with_telemetry {
+            let get_telemetry = crate::consts::get_telemetry_line();
+            (
+                Some(crate::consts::create_telemetry_ctx_line(
+                    fn_name_str.as_str(),
+                )),
+                quote::quote! {
+                    #get_telemetry
+                    let result = my_telemetry_ctx
+                        .track_handler(#fn_name(&#app, request.into(), my_telemetry))
+                        .await;
                     #result_conversion
-                }
-            });
+                },
+            )
         } else {
-            functions.push(quote::quote! {
-                #stream_description
-                async fn #fn_name(&self, request:#input_param)->Result<#out_type, tonic::Status>{
-                    let request = request.into_inner();
-                    let result = #fn_name(&self.app, request.into()).await;
+            (
+                None,
+                quote::quote! {
+                    let result = #fn_name(&#app, request.into()).await;
                     #result_conversion
-                }
-            });
-        }
+                },
+            )
+        };
+
+        // A streamed response is of no use without the caller, so its handler is dropped with the
+        // call. Any other handler is finished - once it has the whole request.
+        let run_handler = if output_is_stream {
+            quote::quote! {
+                my_grpc_extensions::grpc_server_handler::catch_panic(
+                    async move { #call_handler }
+                )
+            }
+        } else if input_is_stream {
+            quote::quote! {
+                my_grpc_extensions::grpc_server_handler::run_to_completion_from_stream(
+                    request,
+                    move |request| async move { #call_handler }
+                )
+            }
+        } else {
+            quote::quote! {
+                my_grpc_extensions::grpc_server_handler::run_to_completion(
+                    async move { #call_handler }
+                )
+            }
+        };
+
+        functions.push(quote::quote! {
+            #stream_description
+
+            async fn #fn_name(&self, request:#input_param)->Result<#out_type, tonic::Status>{
+                #create_telemetry_ctx
+                let #app = self.app.clone();
+                let request = request.into_inner();
+                #run_handler.await
+            }
+        });
     }
 
     let service_name_snake_case = service_description.get_service_name().as_snake_case();

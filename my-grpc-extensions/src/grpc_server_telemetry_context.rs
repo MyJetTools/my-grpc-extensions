@@ -2,8 +2,10 @@
 use my_telemetry::MyTelemetryContext;
 use my_telemetry::{EventNumbers, TelemetryEventTag};
 use rust_extensions::date_time::DateTimeAsMicroseconds;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::task::{Context, Poll};
 
@@ -11,7 +13,8 @@ type TelemetryResponseStream<TItem> =
     Pin<Box<dyn futures_util::Stream<Item = Result<TItem, tonic::Status>> + Send + Sync + 'static>>;
 
 /// Writes the telemetry event of a request when it is dropped: a success, unless the request was
-/// marked as failed with `set_error` or the handler panicked.
+/// marked as failed with `set_error`, the handler panicked, or it was dropped half-way while
+/// `track_handler` was awaiting it.
 pub struct GrpcServerTelemetryContext {
     ctx: Option<MyTelemetryContext>,
     // Taken as the request comes, so the request event numbers before the events of its handler,
@@ -21,6 +24,7 @@ pub struct GrpcServerTelemetryContext {
     addr: Option<SocketAddr>,
     method: Option<String>,
     fail: Mutex<Option<String>>,
+    handler_is_running: AtomicBool,
 }
 
 impl GrpcServerTelemetryContext {
@@ -32,6 +36,7 @@ impl GrpcServerTelemetryContext {
             addr,
             method: Some(method),
             fail: Mutex::new(None),
+            handler_is_running: AtomicBool::new(false),
         }
     }
 
@@ -50,6 +55,16 @@ impl GrpcServerTelemetryContext {
             Ok(mut access) => *access = Some(fail),
             Err(poisoned) => *poisoned.into_inner() = Some(fail),
         }
+    }
+
+    /// Awaits the handler of the request. If the call is dropped before the handler returns - the
+    /// caller has left - the event is written as a fail, `Cancelled`, instead of a success.
+    pub async fn track_handler<TResult>(&self, handler: impl Future<Output = TResult>) -> TResult {
+        self.handler_is_running.store(true, Ordering::Relaxed);
+        let result = handler.await;
+        self.handler_is_running.store(false, Ordering::Relaxed);
+
+        result
     }
 
     /// Moves the context into the response stream, so the event is written when the stream ends
@@ -104,6 +119,7 @@ impl Drop for GrpcServerTelemetryContext {
         let fail = match fail {
             Some(fail) => Some(fail),
             None if std::thread::panicking() => Some("Panic".to_string()),
+            None if *self.handler_is_running.get_mut() => Some("Cancelled".to_string()),
             None => None,
         };
 
@@ -356,6 +372,39 @@ mod tests {
                     "GRPC: NotStartedStream".to_string(),
                     None,
                     Some("Internal: Result is already taken".to_string())
+                ),
+            ]
+        );
+
+        // The handler has returned, and the call is dropped after that - or before it
+        let finished = new_ctx(7, "Finished");
+        finished.track_handler(async {}).await;
+        drop(finished);
+
+        let cancelled = new_ctx(8, "Cancelled");
+        {
+            let handler = cancelled.track_handler(std::future::pending::<()>());
+            let mut handler = std::pin::pin!(handler);
+            assert!(futures_util::poll!(handler.as_mut()).is_pending());
+        }
+        drop(cancelled);
+
+        assert_eq!(
+            take_events(),
+            vec![
+                (
+                    7,
+                    1,
+                    "GRPC: Finished".to_string(),
+                    Some("done".to_string()),
+                    None
+                ),
+                (
+                    8,
+                    1,
+                    "GRPC: Cancelled".to_string(),
+                    None,
+                    Some("Cancelled".to_string())
                 ),
             ]
         );

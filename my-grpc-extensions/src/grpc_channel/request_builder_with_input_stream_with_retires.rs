@@ -3,7 +3,7 @@ use crate::{
     StreamedResponse,
 };
 
-use super::RequestWithInputAsStreamWithResponseAsStreamGrpcExecutor;
+use super::{retry_policy::RetryPolicy, RequestWithInputAsStreamWithResponseAsStreamGrpcExecutor};
 
 pub struct RequestBuilderWithInputStreamWithRetries<
     TService: Send + Sync + 'static,
@@ -11,7 +11,7 @@ pub struct RequestBuilderWithInputStreamWithRetries<
 > {
     input_contract: StreamedRequest<TRequest>,
     channel: GrpcChannel<TService>,
-    max_attempts_amount: usize,
+    retry_policy: RetryPolicy,
 }
 
 impl<TService: Send + Sync + 'static, TRequest: Clone + Send + Sync + 'static>
@@ -25,8 +25,15 @@ impl<TService: Send + Sync + 'static, TRequest: Clone + Send + Sync + 'static>
         Self {
             input_contract,
             channel,
-            max_attempts_amount,
+            retry_policy: RetryPolicy::new(max_attempts_amount),
         }
+    }
+
+    /// The call may run twice with no harm, so it is repeated on a timeout and on `Internal` too -
+    /// though the server may have run it already.
+    pub fn idempotent(mut self) -> Self {
+        self.retry_policy = self.retry_policy.idempotent();
+        self
     }
 
     pub async fn get_response<
@@ -56,7 +63,7 @@ impl<TService: Send + Sync + 'static, TRequest: Clone + Send + Sync + 'static>
                     }
 
                     attempt_no += 1;
-                    if attempt_no >= self.max_attempts_amount {
+                    if !self.retry_policy.has_to_repeat(attempt_no, &err) {
                         return Err(err);
                     }
                 }
@@ -99,7 +106,7 @@ impl<TService: Send + Sync + 'static, TRequest: Clone + Send + Sync + 'static>
                     }
 
                     attempt_no += 1;
-                    if attempt_no >= self.max_attempts_amount {
+                    if !self.retry_policy.has_to_repeat(attempt_no, &err) {
                         return Err(err);
                     }
                 }

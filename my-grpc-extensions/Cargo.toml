@@ -12,8 +12,8 @@ grpc-client = ["my-grpc-client-macros"]
 grpc-server = ["my-grpc-server-macros"]
 # Links the TLS stack: my-tls / rustls, with **ring** as the rustls
 # CryptoProvider — hence `ring` in the name. Without a TLS feature no rustls /
-# webpki / ring crate enters the tree and `grpcs://` endpoints are rejected at
-# connect time.
+# webpki / ring crate enters the tree. TLS itself is not implemented yet: an
+# `https://` endpoint is refused at connect time, with a TLS feature or without.
 #
 # `my-tls/with-ring-crypto-providers` is part of it on purpose: my-tls leaves the
 # provider choice to the consumer, and with none installed its client-config and
@@ -55,6 +55,8 @@ tokio = { version = "*" }
 tonic = { version = "*" }
 hyper = { version = "*" }
 hyper-util = { version = "*", features = ["tokio"] }
+# The one hyper is built on: its error tells a call the server has dropped from a broken connection
+h2 = "*"
 futures-util = "*"
 tokio-stream = "*"
 futures = "*"

@@ -35,6 +35,7 @@ pub fn generate(
         "proto_file",
         "crate_ns",
         "retries",
+        "idempotent",
         "request_timeout_sec",
         "ping_timeout_sec",
         "ping_interval_sec",
@@ -60,6 +61,11 @@ pub fn generate(
     let timeout_sec:u64 = params_list.get_named_param("request_timeout_sec")?.try_into()?;
     let retries:usize = params_list.get_named_param("retries")?.try_into()?;
 
+    let idempotent:bool = match params_list.try_get_named_param("idempotent") {
+        Some(idempotent) => idempotent.try_into()?,
+        None => false,
+    };
+
 
     
     let crate_ns:String = params_list.get_named_param("crate_ns")?.try_into()?;
@@ -83,7 +89,7 @@ pub fn generate(
         }
     }
     
-    let grpc_methods = super::generate_grpc_methods(&proto_file, retries, &overrides, with_telemetry);
+    let grpc_methods = super::generate_grpc_methods(&proto_file, retries, idempotent, &overrides, with_telemetry);
 
 
     let fn_create_service = if with_telemetry{

@@ -1,9 +1,9 @@
 # my-grpc-extensions
 
-Utilities and proc-macros that simplify building gRPC clients and servers on top of `tonic`. It provides connection pooling, retry-aware request builders, streaming helpers, optional telemetry propagation, SSH tunneling, and TLS integration.
+Utilities and proc-macros that simplify building gRPC clients and servers on top of `tonic`. It provides connection pooling, retry-aware request builders, streaming helpers, optional telemetry propagation, and SSH tunneling.
 
 ## Crates in this workspace
-- `my-grpc-extensions` – core helpers (channels, request builders with retries/background ping, streaming utilities, telemetry hooks, SSH/TLS support).
+- `my-grpc-extensions` – core helpers (channels, request builders with retries/background ping, streaming utilities, telemetry hooks, SSH support).
 - `my-grpc-client-macros` – `#[generate_grpc_client]` macro that builds strongly typed clients from your `.proto` with configurable retries/timeouts and optional per-method overrides.
 - `my-grpc-server-macros` – server-side macros that inject telemetry context and helpers to send collections/streams.
 - `macros-tests` – not published: tests of the code the server and client macros generate, built against protos of their own (`protoc` needed, as for any tonic build).
@@ -25,7 +25,7 @@ Feature flags:
 - `grpc-server` – re-export `my-grpc-server-macros` as `my_grpc_extensions::server`.
 - `with-telemetry` – enables telemetry extraction/injection (requires `my-telemetry`).
 - `with-ssh` – connect through SSH port-forwarding using `my-ssh`.
-- `with-ring-tls` – enable TLS support via `my-tls`, rustls on the **ring** crypto provider.
+- `with-ring-tls` – link `my-tls`, rustls on the **ring** crypto provider. TLS itself is not implemented yet: a client refuses an `https://` endpoint, with this feature and without it.
 - `with-rust-tls` – the same, on the pure-Rust `rustls-graviola` provider (no C toolchain; x86_64/aarch64 only).
 - `adjust-server-stream` – customize gRPC server stream channel size/send timeout.
 
@@ -106,7 +106,7 @@ async fn close_position(
     app: &Arc<AppContext>,
     request: ClosePositionGrpcRequest,  // request fields unwrapped — no tonic::Request<T>
 ) -> ClosePositionGrpcResponse {
-    // await directly, no tokio::spawn
+    // await directly, no tokio::spawn: it is finished even if the caller leaves
     crate::flows::close_position(app, request).await
 }
 
@@ -223,6 +223,29 @@ Notes:
 - `with_error` composes with `with_telemetry`: the telemetry context stays the last argument of the
   handler, before the return type changes, and a returned error is written to telemetry as a fail.
 
+### When the caller leaves, and when a handler panics
+
+A caller leaves before the answer when its timeout is over, when it restarts, or when the connection
+breaks. The server drops such a call. What becomes of its handler depends on the RPC:
+
+| RPC | Handler |
+|---|---|
+| Message in, message out | Is finished: of two writes it makes both, not only the first |
+| Stream in, message out | Is finished, if it has read the stream to its end. If not, it is dropped: the rest of the request is not coming |
+| Stream out | Is dropped: there is nobody to read the response. A producer it has spawned goes on until its next `send`, which returns `StreamedSendError::Closed` |
+
+So the caller's timeout does not stop a handler. Give whatever it awaits - a call, a query, a lock -
+a timeout of its own, or the handlers of callers which have long left pile up. A generated client has
+one: `request_timeout_sec`.
+
+A handler which panics answers `Internal`, `handler panicked`. What the panic says stays in the log
+of the server.
+
+A handwritten handler is dropped with its call. To have it finished, and its panic answered, wrap what
+it does: `my_grpc_extensions::grpc_server_handler::run_to_completion(async move { .. }).await`. A panic
+comes out of it as an error, so under [`#[with_telemetry]`](#telemetry-in-a-handwritten-handler-with_telemetry)
+mark it with `set_error`, as any other.
+
 ### What is written to telemetry: `with_telemetry: true`
 
 The context is read from the `process-id` metadata of the request - one id, or several separated by
@@ -236,8 +259,12 @@ it is known:
 | Handler returned a response | success, `done` |
 | Handler returned an error (`with_error: true`) | fail, `{Code}: {message}` - e.g. `NotFound: user not found` |
 | Handler panicked | fail, `Panic` |
+| Handler was dropped, as the caller had left (see above) | fail, `Cancelled` |
 | Streamed response ended | success, `done` |
 | Streamed response yielded an error - `send_error`, or an aborted producer | fail, `{Code}: {message}` |
+
+The event says how the handler ended, not what the caller saw: a handler which was finished after its
+caller had left is a success, `done`, with all the time it took.
 
 The event of a streamed response is written when the stream ends, not when the handler returns, so
 its duration covers the whole response. A client which stops reading half-way ends the stream as
@@ -373,7 +400,7 @@ generate_server!(proto_file: "./proto/Router.proto", crate_ns: "crate::router_gr
 |------|----------------|
 | Streaming output (server → client) | **Yes** — must return stream handle immediately |
 | Streaming input (client → server) | No — collect with `request.into_vec().await` |
-| Non-streaming response | No — await directly |
+| Non-streaming response | No — await directly, the handler is finished even if the caller leaves |
 
 ### Streaming output — use `tokio::spawn`
 
@@ -429,6 +456,11 @@ async fn post_bid_ask(
 }
 ```
 
+A caller which leaves half-way cuts its stream, and tonic shows the cut as an ordinary end. Read in
+the handler itself, such a stream is not taken for a whole one: the handler does not get past its
+end, it is dropped there. In a task of its own it would get a part of a batch as if it were all of
+it.
+
 ### Non-streaming — no `tokio::spawn`
 
 ```rust
@@ -468,16 +500,20 @@ use my_grpc_extensions::client::generate_grpc_client;
     request_timeout_sec: 5,
     ping_timeout_sec: 5,
     ping_interval_sec: 5,
-    overrides: [{ fn_name: "Get", retries: 2 }],
+    overrides: [{ fn_name: "Get", retries: 2, idempotent: true }],
 )]
 pub struct KeyValueGrpcClient;
 ```
 
 Parameters:
 - `proto_file` – path to your proto file; `crate_ns` – module where tonic-generated code lives.
-- `retries` – reconnect/retry attempts on disconnect; `request_timeout_sec` – per-request timeout.
+- `retries` – how many times a call is made at most, the first one included: `0` and `1` are both a
+  single attempt. See [Which failed call is repeated](#which-failed-call-is-repeated).
+- `idempotent` – optional, `false` by default. `true` - the methods may run twice with no harm.
+- `request_timeout_sec` – per-request timeout, of each attempt.
 - `ping_timeout_sec` / `ping_interval_sec` – background ping used to detect drops and reconnect.
-- `overrides` – per-method `retries`, as `[{ fn_name: "Get", retries: 2 }]`.
+- `overrides` – `retries`, `idempotent` or both for a method of its own; what is not given there is
+  the client's.
 - `service_name` – optional; the name `get_grpc_url` is asked with. The struct name by default.
 
 A parameter the macro does not know is a compile error pointing at it.
@@ -486,6 +522,23 @@ The service in the `.proto` has to declare
 `rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);`, named exactly so - it is what the
 background ping calls. No client method is generated for it. Without the RPC in the proto the macro
 does not compile: `E0599`, no method named `ping`.
+
+### Which failed call is repeated
+
+| How the call failed | Is repeated |
+|---|---|
+| The connection could not be opened, or it broke; the server answered `Unavailable` | yes |
+| No answer in `request_timeout_sec`; the handler panicked, or answered `Internal` | only with `idempotent: true` |
+| The server answered any other error | no: the same request gets the same answer |
+
+A call without an answer may have done its work, or be doing it still, so one more would do it twice.
+Mark as `idempotent` what only reads, and what the server knows a repeat of by an id in the request -
+even while it is still working on the first attempt.
+
+A connection can break after the request has reached the server, too. A method which must not run
+twice, and has no such id, needs `retries: 1`.
+
+### Service url
 
 Implement `GrpcClientSettings` to provide service URLs:
 
@@ -506,10 +559,13 @@ impl my_grpc_extensions::GrpcClientSettings for SettingsReader {
 
 | Form | What it does |
 |---|---|
-| `http://host:port` / `https://host:port` | Ordinary endpoint; the host is resolved through DNS. |
+| `http://host:port` | Ordinary endpoint; the host is resolved through DNS. |
 | `http://server-name@ip[:port]` | **Pinned ip** — the socket goes to `ip`, but the request names `server-name`. |
 | `/path/to.sock`, `~/path/to.sock` | UNIX socket (unix only). |
 | `ssh://user@ssh-host:22->http://host:port` | Through an SSH tunnel; needs `with-ssh`. |
+
+An `https://` endpoint is refused with an error: TLS is not implemented yet, and the calls would go in
+plain text.
 
 #### Pinned ip (`server-name@ip`)
 
@@ -527,9 +583,9 @@ picks its endpoint by `:authority` (falling back to the `Host` header for HTTP/1
 origin-form requests), so the server name has to travel with a request that was
 addressed to the proxy's ip.
 
-The port after the ip belongs to the url — `https://name@10.0.0.7:8443` connects to
+The port after the ip belongs to the url — `http://name@10.0.0.7:8443` connects to
 `10.0.0.7:8443` and names `name:8443`; with no port the scheme's default is used
-(80 / 443). IPv6 goes in brackets: `http://name@[2001:db8::1]:8080`. Malformed
+(80). IPv6 goes in brackets: `http://name@[2001:db8::1]:8080`. Malformed
 forms (no ip after `@`, a port before it, a host name instead of an ip) are
 rejected when the channel is created rather than silently resolved.
 

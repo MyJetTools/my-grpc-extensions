@@ -2,8 +2,10 @@ use std::collections::HashMap;
 
 use types_reader::TokensObject;
 
+// What is `None` is taken from the parameters of the client
 pub struct FnOverride<'s> {
-    pub retries: usize,
+    pub retries: Option<usize>,
+    pub idempotent: Option<bool>,
     pub token_stream: &'s TokensObject,
 }
 
@@ -20,15 +22,31 @@ impl<'s> FnOverride<'s> {
         let mut result = HashMap::new();
 
         for item in overrides.iter() {
-            item.check_for_unknown_params(&["fn_name", "retries"])?;
+            item.check_for_unknown_params(&["fn_name", "retries", "idempotent"])?;
 
             let name: String = item.get_named_param("fn_name")?.try_into()?;
 
-            let retries: usize = item.get_named_param("retries")?.try_into()?;
+            let retries = match item.try_get_named_param("retries") {
+                Some(retries) => Some(retries.try_into()?),
+                None => None,
+            };
+
+            let idempotent = match item.try_get_named_param("idempotent") {
+                Some(idempotent) => Some(idempotent.try_into()?),
+                None => None,
+            };
+
+            if retries.is_none() && idempotent.is_none() {
+                return Err(item.throw_error_at_param_token(
+                    "An override has to set `retries` or `idempotent`",
+                ));
+            }
+
             result.insert(
                 name,
                 FnOverride {
                     retries,
+                    idempotent,
                     token_stream: item,
                 },
             );
